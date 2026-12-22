@@ -17,6 +17,24 @@ A lightweight, self-contained **employee attendance web application** built with
 
 ---
 
+## 🙂 Optional Face Login (shared office device)
+
+Employees can log in with their face instead of the PIN on a shared office device. It is optional, and the PIN always keeps working. Face matching runs **on the device**: no face data is sent to Supabase or any server.
+
+1. **Auto setup:** every punch selfie is checked. The first 3 good selfies are saved as the employee's face samples in this browser.
+2. **Test and results:** later punch selfies are compared with the samples, and the match is shown (for example “Face check: 86% match (needs 70%) ✓”). **Results** on the dashboard lists every check.
+3. **Prompt:** when the last 3 checks all recognise the employee, the app asks whether to turn on face login.
+4. **Login:** the PIN screen then shows **🙂 Log in with face**. It logs in the recognised employee only if they turned face login on.
+
+Employees can turn it off or **Delete my face data** from the dashboard.
+
+*   Faces are found with **BlazeFace** (MediaPipe's face detector) and compared with a face-recognition model, both from the [Human](https://github.com/vladmandic/human) library, loaded from jsdelivr (`face-login.js`). BlazeFace alone only finds a face; the recognition model tells employees apart.
+*   A face must match at least 70% and beat every other employee on the device by 10%. Change `MATCH` and `MARGIN` in `face-login.js` if needed.
+*   The models (about 10 MB) download the first time they are needed and are then cached by the browser.
+*   It does not check for printed or on-screen photos, so it is a convenience login, not stronger security than the PIN. Every punch still records a selfie.
+
+---
+
 ## 🛠 Tech Stack
 
 - **Frontend** – Vanilla HTML / CSS / JavaScript (single HTML file)
