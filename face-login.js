@@ -4,10 +4,13 @@
 // uploaded. The PIN always keeps working.
 //
 // How it works:
-// 1. Auto setup: every punch selfie of a logged-in employee is checked. The first good selfies are
-//    saved as that employee's face samples on this device.
+// 0. Ask first: after a PIN login, the employee is asked whether this device may learn their face.
+//    Nothing is saved until they agree.
+// 1. Auto setup: after they agree, their punch selfies are checked. The first good selfies are saved
+//    as their face samples on this device, if they match each other and no other employee.
 // 2. Test: later punch selfies are compared with the samples, and the result is shown.
-// 3. Once the last few tests all recognise the employee, the app asks whether to turn on face login.
+// 3. Once the last few tests all recognise the employee, their next PIN login asks whether to turn
+//    on face login (never on the shared PIN screen, where someone else could answer).
 // 4. Face login: on the PIN screen, "Log in with face" opens the camera and logs in the recognised
 //    employee of this organization.
 
@@ -22,7 +25,7 @@ const MARGIN = 0.1;       // ...and beat every other employee on this device by 
 const SAMPLES_NEEDED = 3; // selfies learned before testing starts
 const MAX_SAMPLES = 6;
 const TESTS_NEEDED = 3;   // the last 3 tests must all pass before face login is offered
-const ASK_AGAIN_DAYS = 7; // after "Not now"
+const ASK_AGAIN_DAYS = 7; // after "Not now" or "Turn off"
 const LOGIN_FRAMES = 2;   // face login needs the same person in 2 frames in a row
 const LOGIN_TIMEOUT_MS = 20000;
 const STORE_KEY = 'attendly_face_v1';
@@ -95,6 +98,16 @@ const passedRecentTests = (person) => {
 const otherText = (t) => (t.other === null || t.other === undefined ? 'no one else on this device yet' : `next closest person ${pct(t.other)}`);
 const bestScore = (embedding, samples, similarity) =>
   samples.reduce((best, sample) => Math.max(best, similarity(embedding, sample)), 0);
+const worstScore = (embedding, samples, similarity) =>
+  samples.reduce((worst, sample) => Math.min(worst, similarity(embedding, sample)), 1);
+const recently = (time) => time && Date.now() - time < ASK_AGAIN_DAYS * 864e5;
+const readyToOffer = (person) => person && person.consented && !person.enabled && !recently(person.declinedAt) && passedRecentTests(person);
+function newPerson(employee, org) {
+  return {
+    orgId: org.id, empId: employee.id, employeeId: employee.employee_id, name: employee.name,
+    samples: [], tests: [], enabled: false, consented: false, optedOut: false, askedAt: null, declinedAt: null,
+  };
+}
 
 // ---------- Small UI helpers (reuse the app's own styles) ----------
 const $ = (id) => document.getElementById(id);
@@ -124,24 +137,41 @@ function modal(id) {
 // ---------- 1 + 2: learn and test from punch selfies ----------
 async function learn(canvas, employee, org) {
   if (!canvas || !employee || !org) return;
+  const person0 = load().people[keyOf(org.id, employee.id)];
+  if (!person0 || !person0.consented) return; // only after the employee agreed
   let face;
   try { face = await analyze(canvas); } catch (e) { console.warn('Face check skipped:', e); return; }
   const data = load();
   const key = keyOf(org.id, employee.id);
-  const person = data.people[key] || (data.people[key] = {
-    orgId: org.id, empId: employee.id, employeeId: employee.employee_id, name: employee.name,
-    samples: [], tests: [], enabled: false, declinedAt: null,
-  });
+  const person = data.people[key];
+  if (!person || !person.consented) return;
   person.name = employee.name;
+  const log = (entry) => { person.tests.push({ at: Date.now(), ...entry }); person.tests = person.tests.slice(-20); };
   if (!face.embedding) {
-    person.tests.push({ at: Date.now(), skipped: face.reason });
-    person.tests = person.tests.slice(-20);
+    log({ skipped: face.reason });
     save(data);
     toast(`Face check skipped: ${face.reason}.`, 'warning');
     return;
   }
+  const others = peopleIn(data, org.id).filter((p) => p !== person && p.samples.length);
+  const scored = others.map((p) => ({ p, s: bestScore(face.embedding, p.samples, face.similarity) })).sort((x, y) => y.s - x.s);
 
   if (person.samples.length < SAMPLES_NEEDED) {
+    // Never learn a face that is already saved for another employee.
+    if (scored.length && scored[0].s >= MATCH) {
+      log({ skipped: `looks like ${scored[0].p.name}'s saved face` });
+      save(data);
+      toast(`Face setup: photo not saved, it looks like ${scored[0].p.name}'s saved face on this device.`, 'warning');
+      return;
+    }
+    // Setup photos must all be the same person. If this one doesn't match, start again from it.
+    if (person.samples.length && worstScore(face.embedding, person.samples, face.similarity) < MATCH) {
+      person.samples = [pack(face.embedding)];
+      log({ skipped: 'did not match earlier setup photos, setup started again' });
+      save(data);
+      toast(`Face setup: this photo didn't match your earlier ones, so setup started again (1 of ${SAMPLES_NEEDED}).`, 'warning');
+      return;
+    }
     person.samples.push(pack(face.embedding));
     save(data);
     toast(`Face login setup: ${person.samples.length} of ${SAMPLES_NEEDED} photos learned on this device.`, 'info');
@@ -150,11 +180,9 @@ async function learn(canvas, employee, org) {
 
   // Test: own samples versus every other employee of this organization on this device.
   const own = bestScore(face.embedding, person.samples, face.similarity);
-  const others = peopleIn(data, org.id).filter((p) => p !== person && p.samples.length);
-  const other = others.reduce((best, p) => Math.max(best, bestScore(face.embedding, p.samples, face.similarity)), 0);
+  const other = scored.length ? scored[0].s : 0;
   const ok = own >= MATCH && own - other >= MARGIN;
-  person.tests.push({ at: Date.now(), own: +own.toFixed(3), other: others.length ? +other.toFixed(3) : null, ok });
-  person.tests = person.tests.slice(-20);
+  log({ own: +own.toFixed(3), other: scored.length ? +other.toFixed(3) : null, ok });
   // A passed test is a good recent photo: keep a few, so changes like glasses or a haircut are learned.
   if (ok) {
     const recentSamples = [...person.samples.slice(SAMPLES_NEEDED), pack(face.embedding)];
@@ -162,16 +190,46 @@ async function learn(canvas, employee, org) {
   }
   save(data);
   toast(`Face check: ${pct(own)} match (needs ${pct(MATCH)}) ${ok ? '✓' : '✗'}`, ok ? 'success' : 'warning');
+  // The question is asked at this employee's next PIN login, not here on the shared PIN screen.
+  if (readyToOffer(person)) toast('Face checks passed. At your next PIN login you can turn on face login.', 'success', 6000);
+}
 
-  const askedRecently = person.declinedAt && Date.now() - person.declinedAt < ASK_AGAIN_DAYS * 864e5;
-  if (!person.enabled && !askedRecently && passedRecentTests(person)) offerFaceLogin(key);
+// ---------- 0: ask before learning ----------
+function askConsent(employee, org) {
+  const key = keyOf(org.id, employee.id);
+  const data = load();
+  const person = data.people[key] || (data.people[key] = newPerson(employee, org));
+  person.askedAt = Date.now();
+  save(data);
+  const overlay = modal('face-consent-modal');
+  const yes = make('button', { className: 'btn btn-primary', textContent: 'Yes, set it up' });
+  const no = make('button', { className: 'btn btn-outline', textContent: 'Not now' });
+  overlay.firstChild.replaceChildren(
+    make('h3', { textContent: `🙂 Set up face login, ${employee.name}?` }),
+    make('div', { className: 'sub', textContent: `If you agree, your next ${SAMPLES_NEEDED} punch selfies are used to learn your face, and the ones after are checked. After ${TESTS_NEEDED} correct checks you can choose to log in with your face.` }),
+    make('div', { className: 'sub', textContent: 'Your face data stays only on this device and is never uploaded. Your PIN always keeps working, and you can delete your face data any time.' }),
+    make('div', { className: 'btn-group' }, [no, yes]),
+  );
+  const close = () => overlay.classList.remove('open');
+  yes.onclick = () => {
+    const fresh = load();
+    const p = fresh.people[key] || (fresh.people[key] = newPerson(employee, org));
+    p.consented = true;
+    p.optedOut = false;
+    save(fresh);
+    close();
+    toast('Face login setup is on. Your next punch selfies will be used.', 'success');
+    renderDashStatus();
+  };
+  no.onclick = () => { close(); renderDashStatus(); };
+  overlay.classList.add('open');
 }
 
 // ---------- 3: prompt after accurate results ----------
 function offerFaceLogin(key) {
   const data = load();
   const person = data.people[key];
-  if (!person) return;
+  if (!person || !person.consented) return;
   const recent = recentTests(person);
   const overlay = modal('face-offer-modal');
   const box = overlay.firstChild;
@@ -192,21 +250,29 @@ function offerFaceLogin(key) {
     close();
     toast('Face login is on for this device.', 'success');
     refreshPinButton();
+    renderDashStatus();
   };
   no.onclick = () => {
     const fresh = load();
     if (fresh.people[key]) { fresh.people[key].declinedAt = Date.now(); save(fresh); }
     close();
+    renderDashStatus();
   };
   overlay.classList.add('open');
 }
 
 // ---------- Dashboard: status, results, turn off, delete ----------
 let dashContext = null;
+// Called when the dashboard opens, i.e. right after this employee logged in.
 function showForEmployee(employee, org) {
   dashContext = employee && org ? { employee, org } : null;
   renderDashStatus();
-  if (dashContext) setTimeout(() => getHuman().catch(() => {}), 1500); // load the models in the background
+  if (!dashContext) return;
+  const key = keyOf(org.id, employee.id);
+  const person = load().people[key];
+  if (person && person.consented) setTimeout(() => getHuman().catch(() => {}), 1500); // load the models in the background
+  if (!person || (!person.consented && !person.optedOut && !recently(person.askedAt))) askConsent(employee, org);
+  else if (readyToOffer(person)) offerFaceLogin(key);
 }
 function renderDashStatus() {
   const anchor = $('dash-employee-id');
@@ -225,17 +291,19 @@ function renderDashStatus() {
     return b;
   };
   let status;
-  if (!person || person.samples.length === 0) status = 'Face login: learns from your punch selfies (stored only on this device).';
+  if (!person || !person.consented) status = 'Face login: not set up on this device.';
+  else if (person.samples.length === 0) status = 'Face login: will learn from your next punch selfies (stored only on this device).';
   else if (person.samples.length < SAMPLES_NEEDED) status = `Face login: learning, ${person.samples.length} of ${SAMPLES_NEEDED} photos.`;
   else if (person.enabled) status = 'Face login: on for this device.';
   else {
     status = `Face login: testing, ${recentTests(person).filter((t) => t.ok).length} of ${TESTS_NEEDED} recent checks passed.`;
   }
   const items = [status];
-  if (person && person.tests.length) items.push(link('Results', () => showResults(employee, org)));
+  if (!person || !person.consented) items.push(link('Set up face login', () => askConsent(employee, org)));
+  if (person && person.consented && person.tests.length) items.push(link('Results', () => showResults(employee, org)));
   if (person && person.enabled) items.push(link('Turn off', () => setEnabled(employee, org, false)));
-  if (person && !person.enabled && passedRecentTests(person)) items.push(link('Turn on', () => offerFaceLogin(keyOf(org.id, employee.id))));
-  if (person) items.push(link('Delete my face data', () => forget(org.id, employee.id, true)));
+  if (person && person.consented && !person.enabled && passedRecentTests(person)) items.push(link('Turn on', () => offerFaceLogin(keyOf(org.id, employee.id))));
+  if (person && (person.consented || person.samples.length)) items.push(link('Delete my face data', () => deleteMine(employee, org)));
   panel.replaceChildren(...items);
 }
 function setEnabled(employee, org, on) {
@@ -243,15 +311,26 @@ function setEnabled(employee, org, on) {
   const person = data.people[keyOf(org.id, employee.id)];
   if (!person) return;
   person.enabled = on;
+  if (!on) person.declinedAt = Date.now(); // don't ask again straight away
   save(data);
   toast(on ? 'Face login is on for this device.' : 'Face login is off. Your PIN still works.', 'info');
   renderDashStatus();
 }
-function forget(orgId, empId, announce) {
+// "Delete my face data": removes the face data and keeps setup off until the employee turns it on again.
+function deleteMine(employee, org) {
+  const data = load();
+  const key = keyOf(org.id, employee.id);
+  data.people[key] = { ...newPerson(employee, org), optedOut: true };
+  save(data);
+  toast('Your face data was deleted from this device. Face login setup stays off until you turn it on.', 'info', 6000);
+  renderDashStatus();
+  refreshPinButton();
+}
+// Removes everything about an employee who no longer exists in the database.
+function forget(orgId, empId) {
   const data = load();
   delete data.people[keyOf(orgId, empId)];
   save(data);
-  if (announce) toast('Your face data was deleted from this device.', 'info');
   renderDashStatus();
 }
 function showResults(employee, org) {
@@ -288,7 +367,7 @@ function refreshPinButton() {
     button.onclick = openFaceLogin;
     anchor.before(button);
   }
-  button.style.display = pinOrg && peopleIn(load(), pinOrg.id).some((p) => p.enabled) ? '' : 'none';
+  button.style.display = pinOrg && peopleIn(load(), pinOrg.id).some((p) => p.consented && p.enabled) ? '' : 'none';
 }
 
 async function openFaceLogin() {
@@ -324,7 +403,7 @@ async function openFaceLogin() {
   }
 
   const data = load();
-  const everyone = peopleIn(data, org.id).filter((p) => p.samples.length);
+  const everyone = peopleIn(data, org.id).filter((p) => p.consented && p.samples.length);
   const enabled = everyone.filter((p) => p.enabled);
   const started = Date.now();
   let candidate = null;
