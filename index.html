@@ -947,6 +947,9 @@
     <!-- ===== TOAST CONTAINER ===== -->
     <div class="toast-container" id="toast-container"></div>
 
+    <!-- ===== OPTIONAL FACE LOGIN (runs on this device only) ===== -->
+    <script type="module" src="face-login.js"></script>
+
     <!-- ===== JAVASCRIPT ===== -->
     <script>
         (function() {
@@ -1141,6 +1144,8 @@
                 updatePinDots('');
                 showScreen('screen-pin');
                 setTimeout(() => pinInput.focus(), 200);
+                // Optional face login (face-login.js): shows "Log in with face" if someone turned it on here.
+                if (window.AttendlyFace) window.AttendlyFace.showForOrg(org);
             }
 
             function goToDashboard(emp) {
@@ -1149,6 +1154,7 @@
                 dashOrgName.textContent = currentOrg ? currentOrg.org_name : '—';
                 dashEmployeeId.textContent = `ID: ${emp.employee_id}`;
                 showScreen('screen-dash');
+                if (window.AttendlyFace) window.AttendlyFace.showForEmployee(emp, currentOrg);
                 // Start camera automatically
                 capturedImageData = null;
                 startCamera();
@@ -1401,6 +1407,8 @@
                 const ctx = canvas.getContext('2d');
                 ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
                 capturedImageData = canvas.toDataURL('image/jpeg', 0.92);
+                // Face login auto setup: learn from / test against this selfie on this device only.
+                if (window.AttendlyFace) window.AttendlyFace.learn(canvas, currentEmployee, currentOrg);
 
                 punchBtn.disabled = true;
                 punchBtnLabel.textContent = 'Processing...';
@@ -1473,6 +1481,8 @@
                 const ctx = canvas.getContext('2d');
                 ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
                 capturedImageData = canvas.toDataURL('image/jpeg', 0.92);
+                // Face login auto setup: learn from / test against this selfie on this device only.
+                if (window.AttendlyFace) window.AttendlyFace.learn(canvas, currentEmployee, currentOrg);
 
                 const type = reasonType.value;
                 const detail = reasonDetail.value;
@@ -2013,6 +2023,40 @@
                         await fetchSupabaseConfig(uuid, pin);
                     } catch (err) {
                         showToast(err.message, 'error');
+                    }
+                });
+
+                // Face login (face-login.js) recognised an employee of this organization on this device.
+                document.addEventListener('attendly:face-login', async (event) => {
+                    const { orgId, empId } = event.detail || {};
+                    if (!supabase || !currentOrg || currentOrg.id !== orgId) return;
+                    try {
+                        // Check the employee still exists before logging in.
+                        const { data, error } = await supabase
+                            .from('employees')
+                            .select('id, organization_id, employee_id, name, role')
+                            .eq('id', empId)
+                            .eq('organization_id', orgId)
+                            .maybeSingle();
+                        if (error) throw error;
+                        if (!data) {
+                            window.AttendlyFace.forget(orgId, empId);
+                            showToast('This employee was not found. Please use your PIN.', 'error');
+                            return;
+                        }
+                        const emp = {
+                            id: data.id,
+                            organization_id: data.organization_id,
+                            employee_id: data.employee_id,
+                            name: data.name || data.employee_id,
+                            role: data.role || '',
+                        };
+                        localStorage.setItem(STORAGE_EMP_KEY, JSON.stringify(emp));
+                        goToDashboard(emp);
+                        showToast(`Welcome, ${emp.name}!`, 'success');
+                    } catch (err) {
+                        console.error(err);
+                        showToast('Face login error. Please use your PIN.', 'error');
                     }
                 });
 
