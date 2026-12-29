@@ -161,7 +161,7 @@ async function learn(canvas, employee, org) {
     if (scored.length && scored[0].s >= MATCH) {
       log({ skipped: `looks like ${scored[0].p.name}'s saved face` });
       save(data);
-      toast(`Face setup: photo not saved, it looks like ${scored[0].p.name}'s saved face on this device.`, 'warning');
+      toast(`Face setup: photo not saved, it looks like ${scored[0].p.name}'s saved face on this device. If this is your face, ${scored[0].p.name}'s face data is wrong: ${scored[0].p.name} should log in with their PIN and tap "Delete my face data", then you can set up again.`, 'warning', 9000);
       return;
     }
     // Setup photos must all be the same person. If this one doesn't match, start again from it.
